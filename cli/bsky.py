@@ -19,7 +19,7 @@ from pathlib import Path
 from atproto import Client, models
 
 sys.path.insert(0, str(Path(__file__).parent))
-from _facets import extract_facets  # noqa: E402
+from _facets import extract_facets, strip_markdown_links  # noqa: E402
 
 STATE_DIR = Path.home() / ".local/share/openclaw/bluesky"
 SESSION_FILE = STATE_DIR / "session.txt"
@@ -148,6 +148,27 @@ def cmd_whoami(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _prepare_post(client: Client, text: str, utms: dict[str, str] | None = None) -> tuple[str, list[dict]]:
+    """Rewrite markdown links to plain text + facets, then scan for URLs/hashtags/mentions.
+
+    Returns (sanitized_text, facets_raw). Callers must use the returned text
+    when calling `client.send_post` — the original text contains markdown
+    syntax that Bluesky would render literally.
+    """
+    text, md_facets = strip_markdown_links(text, utms=utms)
+    other_facets = extract_facets(client, text, utms=utms)
+    # Drop other_facets that overlap any markdown facet byte range. If a
+    # markdown link's display text itself looks like a URL/hashtag/mention
+    # (e.g. `[raidcli.dev](https://raidcli.dev)`), extract_facets would emit
+    # a duplicate facet over the same span — Bluesky rejects overlapping facets.
+    md_ranges = [(f["index"]["byteStart"], f["index"]["byteEnd"]) for f in md_facets]
+    def _overlaps(f: dict) -> bool:
+        s, e = f["index"]["byteStart"], f["index"]["byteEnd"]
+        return any(s < me and e > ms for ms, me in md_ranges)
+    other_facets = [f for f in other_facets if not _overlaps(f)]
+    return text, md_facets + other_facets
+
+
 def _build_facets(client: Client, text: str, utms: dict[str, str] | None = None) -> list:
     raw = extract_facets(client, text, utms=utms)
     return [models.AppBskyRichtextFacet.Main(**f) for f in raw] if raw else None
@@ -172,7 +193,7 @@ def cmd_post(args: argparse.Namespace) -> int:
         print("error: empty post", file=sys.stderr)
         return 1
     utms = None if args.no_utm else _build_utms("post", args.campaign, None)
-    facets_raw = extract_facets(client, text, utms=utms)
+    text, facets_raw = _prepare_post(client, text, utms=utms)
     if args.dry_run:
         print("--- DRY RUN (would post) ---")
         print(text)
@@ -258,14 +279,14 @@ def cmd_reply(args: argparse.Namespace) -> int:
         "parent": {"uri": parent.uri, "cid": parent.cid},
     }
     utms = None if args.no_utm else _build_utms("reply", args.campaign, None)
-    facets_raw = extract_facets(client, args.text, utms=utms)
+    text, facets_raw = _prepare_post(client, args.text, utms=utms)
     facets = [models.AppBskyRichtextFacet.Main(**f) for f in facets_raw] if facets_raw else None
-    res = client.send_post(text=args.text, reply_to=reply_to, facets=facets)
+    res = client.send_post(text=text, reply_to=reply_to, facets=facets)
     print(f"replied: {res.uri}")
     if utms:
         tagged = _tagged_urls(facets_raw)
         if tagged:
-            _log_post(res.uri, utms, args.text, tagged)
+            _log_post(res.uri, utms, text, tagged)
             print(f"  utm:  content={utms['utm_content']} medium=reply campaign={utms['utm_campaign']} (logged to posts.jsonl)")
     return 0
 
