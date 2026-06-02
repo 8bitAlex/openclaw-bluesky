@@ -22,6 +22,36 @@ URL_RE = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
 TAG_RE = re.compile(r"(?:^|\s)(#[^\s#]*[A-Za-z][^\s#]*)")
 # Mention: AT-proto handles must contain a dot.
 MENTION_RE = re.compile(r"(?:^|\s)(@[a-zA-Z0-9][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9-]*)+)")
+# Markdown link: [display](url). Display can't contain ], url can't contain ).
+# Bluesky has no native bold/italic facet but DOES support link facets where the
+# visible text differs from the href — this is exactly the right primitive.
+MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)\s]+)\)")
+
+# Bare URL without scheme (e.g. "example.com/path"). Used to auto-facet links a
+# human would intuitively recognize as URLs but didn't bother to prefix with
+# https://. Conservative on purpose: requires an alphabetic TLD of 2+ chars
+# (skips "file.txt" → .txt isn't a TLD, and "v2.7" → numeric) and gated on
+# COMMON_TLDS so we don't link random "word.word" patterns. Leading boundary
+# rejects `://`, `@`, alphanumeric, and `/` to skip URLs inside other URLs,
+# email addresses, and file paths.
+BARE_URL_RE = re.compile(
+    r"(?:^|(?<=[\s(\[<,]))"
+    r"([a-zA-Z0-9][a-zA-Z0-9-]*"           # first label (no leading dash)
+    r"(?:\.[a-zA-Z0-9][a-zA-Z0-9-]*)*"     # middle labels (optional)
+    r"\.([a-zA-Z]{2,24}))"                 # TLD (alpha, 2-24 chars) — capture group 2
+    r"(/[^\s<>]*)?",                       # optional path
+)
+
+# Common TLDs we'll auto-facet. Not exhaustive — meant to cover ~99% of real
+# usage while keeping false positives low. Owned domains in BSKY_UTM_DOMAINS
+# always match regardless of this list.
+COMMON_TLDS = frozenset("""
+com net org io dev app ai co me edu gov mil int
+us uk ca au de fr es it nl jp cn in br mx ru za info biz tv cc bz nz pl tr
+no se fi dk be ch at gr pt ie ar cl il sg hk kr tw th my ph id vn
+blog xyz tech site store online cloud digital news media tools work life
+software design studio space website page link click chat zone today live
+""".split())
 
 
 def _byte_span(text: str, char_start: int, char_end: int) -> tuple[int, int]:
@@ -77,6 +107,50 @@ def _bare_domain_re(domains: set[str]) -> re.Pattern | None:
     )
 
 
+def strip_markdown_links(text: str, utms: dict[str, str] | None = None) -> tuple[str, list[dict]]:
+    """Replace `[display](url)` markdown links with just `display` and return
+    the rewritten text plus a link-facet per match.
+
+    Why this exists: Bluesky has no markdown rendering, so `[GitHub](https://…)`
+    would show literally with brackets visible. But Bluesky DOES support link
+    facets that decouple display text from href — perfect fit. We strip the
+    syntax and emit a facet so "See it on [GitHub](url)" renders as
+    "See it on GitHub" with a clickable underline.
+
+    UTM rewriting applies the same way it does to bare URLs — owned-domain
+    hrefs get utm_* merged in. If the href lacks a scheme (`raidcli.dev/foo`),
+    we prepend `https://` so the resulting facet is a valid URI.
+    """
+    if not MD_LINK_RE.search(text):
+        return text, []
+    utms = utms or {}
+    out_parts: list[str] = []
+    facets: list[dict] = []
+    cursor = 0
+    out_byte_offset = 0
+    for m in MD_LINK_RE.finditer(text):
+        # Append unchanged text between matches.
+        chunk = text[cursor:m.start()]
+        out_parts.append(chunk)
+        out_byte_offset += len(chunk.encode("utf-8"))
+        display = m.group(1)
+        href = m.group(2)
+        if not href.startswith(("http://", "https://")):
+            href = f"https://{href}"
+        href = _apply_utms(href, utms)
+        bs = out_byte_offset
+        be = bs + len(display.encode("utf-8"))
+        facets.append({
+            "index": {"byteStart": bs, "byteEnd": be},
+            "features": [{"$type": "app.bsky.richtext.facet#link", "uri": href}],
+        })
+        out_parts.append(display)
+        out_byte_offset = be
+        cursor = m.end()
+    out_parts.append(text[cursor:])
+    return "".join(out_parts), facets
+
+
 def extract_facets(client: Any, text: str, utms: dict[str, str] | None = None) -> list[dict]:
     """Return list of facet dicts for the given post text.
 
@@ -130,6 +204,31 @@ def extract_facets(client: Any, text: str, utms: dict[str, str] | None = None) -
                 "index": {"byteStart": bs, "byteEnd": be},
                 "features": [{"$type": "app.bsky.richtext.facet#link", "uri": href}],
             })
+
+    # Third pass: any other bare URL with a recognizable TLD (e.g. "example.com/x"
+    # written without the https:// prefix). No UTM rewriting — that's owned-only.
+    for m in BARE_URL_RE.finditer(text):
+        host = m.group(1)
+        tld = m.group(2).lower()
+        if tld not in COMMON_TLDS:
+            continue
+        start = m.start(1)
+        # Include the optional path; trim sentence-ending punctuation.
+        end = m.end()
+        span_text = text[start:end]
+        trimmed_span = _trim_url(span_text)
+        if not trimmed_span:
+            continue
+        end = start + len(trimmed_span)
+        if any(s <= start < e or s < end <= e for s, e in covered):
+            continue
+        bs, be = _byte_span(text, start, end)
+        href = _apply_utms(f"https://{trimmed_span}", utms)
+        covered.append((start, end))
+        facets.append({
+            "index": {"byteStart": bs, "byteEnd": be},
+            "features": [{"$type": "app.bsky.richtext.facet#link", "uri": href}],
+        })
 
     for m in TAG_RE.finditer(text):
         tag_with_hash = m.group(1)
