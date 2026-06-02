@@ -157,6 +157,15 @@ def _prepare_post(client: Client, text: str, utms: dict[str, str] | None = None)
     """
     text, md_facets = strip_markdown_links(text, utms=utms)
     other_facets = extract_facets(client, text, utms=utms)
+    # Drop other_facets that overlap any markdown facet byte range. If a
+    # markdown link's display text itself looks like a URL/hashtag/mention
+    # (e.g. `[raidcli.dev](https://raidcli.dev)`), extract_facets would emit
+    # a duplicate facet over the same span — Bluesky rejects overlapping facets.
+    md_ranges = [(f["index"]["byteStart"], f["index"]["byteEnd"]) for f in md_facets]
+    def _overlaps(f: dict) -> bool:
+        s, e = f["index"]["byteStart"], f["index"]["byteEnd"]
+        return any(s < me and e > ms for ms, me in md_ranges)
+    other_facets = [f for f in other_facets if not _overlaps(f)]
     return text, md_facets + other_facets
 
 

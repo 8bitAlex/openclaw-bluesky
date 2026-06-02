@@ -135,7 +135,11 @@ def strip_markdown_links(text: str, utms: dict[str, str] | None = None) -> tuple
         out_byte_offset += len(chunk.encode("utf-8"))
         display = m.group(1)
         href = m.group(2)
-        if not href.startswith(("http://", "https://")):
+        # Only prepend https:// for schemeless hrefs. Preserve other schemes
+        # (mailto:, tel:, ftp:, etc.) and protocol-relative //host paths.
+        if href.startswith("//"):
+            href = f"https:{href}"
+        elif not re.match(r"[a-zA-Z][a-zA-Z0-9+.\-]*:", href):
             href = f"https://{href}"
         href = _apply_utms(href, utms)
         bs = out_byte_offset
