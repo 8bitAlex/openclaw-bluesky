@@ -8,9 +8,11 @@ re-login on every invocation.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -153,6 +155,115 @@ def _build_facets(client: Client, text: str, utms: dict[str, str] | None = None)
     return [models.AppBskyRichtextFacet.Main(**f) for f in raw] if raw else None
 
 
+# Bluesky's video service accepts video/mp4 only (other MIME types get
+# "Expected video/mp4" 400 errors at post time). Anything else is transcoded
+# via ffmpeg before upload. Limits below match the documented service caps;
+# we fail fast with a clear message rather than letting the server reject.
+_VIDEO_MAX_BYTES = 100 * 1024 * 1024   # 100 MB
+_VIDEO_MAX_DURATION_S = 60.0           # 60 s
+
+
+def _ffprobe(path: Path) -> dict:
+    """Return {codec, width, height, duration_s, mime} via ffprobe. Empty dict if probe fails."""
+    if not shutil.which("ffprobe"):
+        return {}
+    try:
+        out = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name,width,height",
+                "-show_entries", "format=duration,format_name",
+                "-of", "json", str(path),
+            ],
+            capture_output=True, text=True, check=True, timeout=20,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {}
+    try:
+        d = json.loads(out.stdout)
+        stream = (d.get("streams") or [{}])[0]
+        fmt = d.get("format", {})
+        return {
+            "codec": stream.get("codec_name"),
+            "width": stream.get("width"),
+            "height": stream.get("height"),
+            "duration_s": float(fmt.get("duration") or 0) or None,
+            "format_names": fmt.get("format_name", ""),
+        }
+    except Exception:
+        return {}
+
+
+def _prepare_video(path: Path) -> tuple[bytes, "models.AppBskyEmbedDefs.AspectRatio | None"]:
+    """Return (mp4_bytes, aspect_ratio_or_None) for a video file.
+
+    If the input is already MP4, returned as-is. Otherwise transcoded to MP4
+    via ffmpeg (H.264 video + AAC audio, web-optimized faststart). Raises a
+    clear error if ffmpeg is needed but not installed, or if the file exceeds
+    Bluesky's documented limits (60s, 100 MB).
+    """
+    if not path.exists():
+        raise SystemExit(f"error: video file not found: {path}")
+
+    probe = _ffprobe(path)
+    if probe.get("duration_s") and probe["duration_s"] > _VIDEO_MAX_DURATION_S:
+        raise SystemExit(
+            f"error: video is {probe['duration_s']:.1f}s, Bluesky max is "
+            f"{_VIDEO_MAX_DURATION_S:.0f}s. Trim it first (ffmpeg -ss/-t)."
+        )
+
+    suffix = path.suffix.lower()
+    needs_transcode = suffix != ".mp4"
+    src_for_size = path
+    transcoded_tmp: Path | None = None
+
+    if needs_transcode:
+        if not shutil.which("ffmpeg"):
+            raise SystemExit(
+                f"error: {suffix or 'unknown'} input needs ffmpeg to transcode to mp4. "
+                "Install ffmpeg (apt/brew install ffmpeg) or supply an .mp4 file."
+            )
+        # Stable cache filename per source so re-runs skip the work.
+        digest = hashlib.sha1(str(path.resolve()).encode() + str(path.stat().st_mtime).encode()).hexdigest()[:12]
+        transcoded_tmp = Path("/tmp") / f"bsky-vid-{digest}.mp4"
+        if not transcoded_tmp.exists():
+            print(f"transcoding {path.name} -> mp4 (H.264/AAC) ...", file=sys.stderr)
+            try:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-i", str(path),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                        "-pix_fmt", "yuv420p",
+                        "-movflags", "+faststart",
+                        "-c:a", "aac", "-b:a", "128k",
+                        str(transcoded_tmp),
+                    ],
+                    check=True, timeout=300,
+                )
+            except subprocess.CalledProcessError as e:
+                raise SystemExit(f"error: ffmpeg transcode failed (exit {e.returncode}). Try supplying an mp4 directly.")
+            except subprocess.TimeoutExpired:
+                raise SystemExit("error: ffmpeg transcode timed out after 5min. Trim or pre-transcode the video.")
+        src_for_size = transcoded_tmp
+        # Re-probe the output so aspect ratio matches what we actually upload.
+        probe = _ffprobe(transcoded_tmp) or probe
+
+    size = src_for_size.stat().st_size
+    if size > _VIDEO_MAX_BYTES:
+        raise SystemExit(
+            f"error: video is {size / 1024 / 1024:.1f} MB after prep, Bluesky max is "
+            f"{_VIDEO_MAX_BYTES // 1024 // 1024} MB. Re-encode at a lower bitrate."
+        )
+
+    video_bytes = src_for_size.read_bytes()
+    aspect = None
+    if probe.get("width") and probe.get("height"):
+        aspect = models.AppBskyEmbedDefs.AspectRatio(width=probe["width"], height=probe["height"])
+    return video_bytes, aspect
+
+
 def _tagged_urls(facets_raw: list[dict]) -> list[str]:
     """Return link-facet URIs that actually got UTMs applied (so the log
     only records URLs the rewrite touched, not every link in the post)."""
@@ -173,10 +284,17 @@ def cmd_post(args: argparse.Namespace) -> int:
         return 1
     utms = None if args.no_utm else _build_utms("post", args.campaign, None)
     facets_raw = extract_facets(client, text, utms=utms)
+    video_bytes = None
+    video_aspect = None
+    if args.video:
+        video_bytes, video_aspect = _prepare_video(Path(args.video))
     if args.dry_run:
         print("--- DRY RUN (would post) ---")
         print(text)
         print(f"--- utms --- {utms or '(disabled)'}")
+        if args.video:
+            ar = f"{video_aspect.width}x{video_aspect.height}" if video_aspect else "unknown"
+            print(f"--- video --- {args.video} ({len(video_bytes)} bytes, aspect {ar}, alt={args.video_alt!r})")
         print("--- facets ---")
         for f in facets_raw:
             feat = f["features"][0]
@@ -188,7 +306,16 @@ def cmd_post(args: argparse.Namespace) -> int:
             print("  (none)")
         return 0
     facets = [models.AppBskyRichtextFacet.Main(**f) for f in facets_raw] if facets_raw else None
-    res = client.send_post(text=text, facets=facets)
+    if args.video:
+        res = client.send_video(
+            text=text,
+            video=video_bytes,
+            video_alt=args.video_alt,
+            facets=facets,
+            video_aspect_ratio=video_aspect,
+        )
+    else:
+        res = client.send_post(text=text, facets=facets)
     print(f"posted: {res.uri}")
     print(f"  cid:  {res.cid}")
     web_id = res.uri.rsplit("/", 1)[-1]
@@ -260,7 +387,18 @@ def cmd_reply(args: argparse.Namespace) -> int:
     utms = None if args.no_utm else _build_utms("reply", args.campaign, None)
     facets_raw = extract_facets(client, args.text, utms=utms)
     facets = [models.AppBskyRichtextFacet.Main(**f) for f in facets_raw] if facets_raw else None
-    res = client.send_post(text=args.text, reply_to=reply_to, facets=facets)
+    if args.video:
+        video_bytes, video_aspect = _prepare_video(Path(args.video))
+        res = client.send_video(
+            text=args.text,
+            video=video_bytes,
+            video_alt=args.video_alt,
+            reply_to=reply_to,
+            facets=facets,
+            video_aspect_ratio=video_aspect,
+        )
+    else:
+        res = client.send_post(text=args.text, reply_to=reply_to, facets=facets)
     print(f"replied: {res.uri}")
     if utms:
         tagged = _tagged_urls(facets_raw)
@@ -345,6 +483,8 @@ def main() -> int:
     sp.add_argument("--dry-run", action="store_true", help="print text + facets, do not post")
     sp.add_argument("--campaign", help="utm_campaign value (default: $BSKY_UTM_CAMPAIGN or 'organic')")
     sp.add_argument("--no-utm", action="store_true", help="post URLs raw, skip UTM rewrite + ledger entry")
+    sp.add_argument("--video", help="attach a video file (mp4 direct; webm/mov/etc. transcoded via ffmpeg)")
+    sp.add_argument("--video-alt", default=None, help="alt text describing the video (recommended for accessibility)")
     sp.set_defaults(func=cmd_post)
 
     sp = sub.add_parser("delete", help="delete a post by URI")
@@ -365,6 +505,8 @@ def main() -> int:
     sp.add_argument("text")
     sp.add_argument("--campaign", help="utm_campaign value (default: $BSKY_UTM_CAMPAIGN or 'organic')")
     sp.add_argument("--no-utm", action="store_true", help="post URLs raw, skip UTM rewrite + ledger entry")
+    sp.add_argument("--video", help="attach a video file (mp4 direct; webm/mov/etc. transcoded via ffmpeg)")
+    sp.add_argument("--video-alt", default=None, help="alt text describing the video (recommended for accessibility)")
     sp.set_defaults(func=cmd_reply)
 
     sp = sub.add_parser("like", help="like a post URI")
