@@ -15,6 +15,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -164,22 +165,33 @@ _VIDEO_MAX_DURATION_S = 60.0           # 60 s
 
 
 def _ffprobe(path: Path) -> dict:
-    """Return {codec, width, height, duration_s, mime} via ffprobe. Empty dict if probe fails."""
+    """Return {codec, width, height, duration_s, format_names} via ffprobe.
+
+    Returns an empty dict only if ffprobe runs but its output can't be parsed.
+    Raises SystemExit if ffprobe is not installed or the probe itself fails —
+    callers rely on probe data for fast-fail duration/aspect checks, so silently
+    skipping them would let oversized videos reach the server.
+    """
     if not shutil.which("ffprobe"):
-        return {}
+        raise SystemExit(
+            "error: ffprobe (from ffmpeg) is required to inspect videos. "
+            "Install ffmpeg (apt/brew install ffmpeg) and retry."
+        )
     try:
         out = subprocess.run(
             [
                 "ffprobe", "-v", "error",
                 "-select_streams", "v:0",
-                "-show_entries", "stream=codec_name,width,height",
-                "-show_entries", "format=duration,format_name",
+                "-show_entries",
+                "stream=codec_name,width,height:format=duration,format_name",
                 "-of", "json", str(path),
             ],
             capture_output=True, text=True, check=True, timeout=20,
         )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return {}
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(f"error: ffprobe failed (exit {e.returncode}) on {path}.")
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"error: ffprobe timed out on {path}.")
     try:
         d = json.loads(out.stdout)
         stream = (d.get("streams") or [{}])[0]
@@ -225,8 +237,13 @@ def _prepare_video(path: Path) -> tuple[bytes, "models.AppBskyEmbedDefs.AspectRa
                 "Install ffmpeg (apt/brew install ffmpeg) or supply an .mp4 file."
             )
         # Stable cache filename per source so re-runs skip the work.
-        digest = hashlib.sha1(str(path.resolve()).encode() + str(path.stat().st_mtime).encode()).hexdigest()[:12]
-        transcoded_tmp = Path("/tmp") / f"bsky-vid-{digest}.mp4"
+        # Use st_mtime_ns (integer, full filesystem resolution) so rapid edits
+        # invalidate the cache instead of silently reusing a stale mp4, and
+        # honor TMPDIR via tempfile.gettempdir().
+        digest = hashlib.sha1(
+            str(path.resolve()).encode() + str(path.stat().st_mtime_ns).encode()
+        ).hexdigest()[:12]
+        transcoded_tmp = Path(tempfile.gettempdir()) / f"bsky-vid-{digest}.mp4"
         if not transcoded_tmp.exists():
             print(f"transcoding {path.name} -> mp4 (H.264/AAC) ...", file=sys.stderr)
             try:
